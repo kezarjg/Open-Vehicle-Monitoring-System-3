@@ -206,6 +206,11 @@ void OvmsVehicleToyotaETNGA::HandleAwakeState()
     // PISW-based arm logic (mirrors sim S.AWAKE branch)
     int pisw = m_v_charge_pisw_raw->AsInt();
     bool lid_open = StandardMetrics.ms_v_door_chargeport->AsBool();
+    // Only trust a lid value written after AWAKE was entered. On leaving the charge states
+    // v.d.cp still holds the latched "open" from TransitionToChargeHandshakeState, or a
+    // pre-unplug 0x1625 read (cable seated = lid open) from the AWAKE pass-through of a
+    // CHARGE_WAIT resume. Arming on that started the 15-min watch after every unplug.
+    bool lid_fresh = (int)StandardMetrics.ms_v_door_chargeport->LastModified() > m_awake_entered;
 
     // pisw is polled @5s in AWAKE (obdii_polls_base[]; also required by the wake-reconcile
     // above), so a seated cable is detected here directly. The lid-open arm logic below
@@ -223,7 +228,7 @@ void OvmsVehicleToyotaETNGA::HandleAwakeState()
         return;
     }
     if (!m_armed_for_charge) {
-        if (lid_open) {
+        if (lid_open && lid_fresh) {
             // Charge door just opened: arm and start the 15-min cable watch
             m_armed_for_charge = true;
             m_cable_watch_start = monotonic;
@@ -235,6 +240,12 @@ void OvmsVehicleToyotaETNGA::HandleAwakeState()
             TransitionToSleepState();
             return;
         }
+    } else if (!lid_open && lid_fresh) {
+        // Charge door closed with no cable: nobody is plugging in. Drop the cable watch and
+        // fall back to the AWAKE no-activity timeout (measured from AWAKE entry, so this
+        // sleeps on the next tick if that has already elapsed). Re-arms if the door reopens.
+        ESP_LOGI(TAG, "Charge door closed, no cable — cable watch cancelled");
+        m_armed_for_charge = false;
     } else if (monotonic - m_cable_watch_start > 900) {
         // Cable watch expired (15 min armed, no cable plug-in) → sleep
         ESP_LOGI(TAG, "Armed 15min, no cable plug-in — giving up");

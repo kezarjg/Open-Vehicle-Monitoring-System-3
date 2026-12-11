@@ -233,7 +233,8 @@ diagnosing behaviour.
      - Any CAN2 frame, or a 12V rising edge
      - A small keep-alive set: control mode and charge lid, park-brake status, the cable-seated
        signal and the pack capacity arrays.  Two watchdogs bound how long this can last — 5
-       minutes if the charge door never opens, 15 minutes if it opened but no cable follows.
+       minutes if the charge door never opens, 15 minutes if it is opened and left open with no
+       cable.  Closing the door without plugging in drops back to the 5-minute limit.
    * - ``DRIVING``
      - The vehicle reports its control mode as driving
      - The full driving set at 1 to 120 s: speed, gear, odometer, throttle and brakes, pack
