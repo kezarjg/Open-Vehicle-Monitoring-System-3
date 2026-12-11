@@ -267,9 +267,9 @@ mid-wait, the removal is reconciled on the next wake, and the session is closed 
 ``ms_v_charge_state`` follows the charge states: ``prepared`` in ``CHARGE_HANDSHAKE``,
 ``charging`` in ``CHARGE_AC`` and ``CHARGE_DC``, ``stopped`` in ``CHARGE_WAIT``, and ``done`` on
 returning to ``AWAKE`` after energy was delivered (empty if the session was cancelled before it
-started).  Note that ``v.e.awake`` reads ``false`` in every charge state — the car is not
-switched on — which is what stops the periodic "Vehicle is idling" notification from firing
-during a charge.
+started).  Note that ``v.e.awake`` is ``true`` only in ``DRIVING`` and reads ``false`` in
+``AWAKE`` and every charge state — the car is not switched on — which is what stops the periodic
+"Vehicle is idling" notification from firing while parked or charging.
 
 ------------
 Poll targets

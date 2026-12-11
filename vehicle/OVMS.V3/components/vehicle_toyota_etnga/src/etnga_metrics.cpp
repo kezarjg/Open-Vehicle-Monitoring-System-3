@@ -1190,9 +1190,10 @@ void OvmsVehicleToyotaETNGA::SetPollState(int state)
 
     ESP_LOGI(TAG, "Transitioning from the %s to the %s state", CurrentPollStateText, NextPollStateText);
 
-    // v.e.awake reflects the standard "switched on" meaning: true only while actively
-    // awake for a non-charge reason. Charge states poll with the car off -> awake stays false.
-    SetAwake(state == PollState::AWAKE || state == PollState::DRIVING);
+    // v.e.awake reflects the standard "switched on by the user" meaning: true only in DRIVING
+    // (HV system up). AWAKE is module-side bus activity with the car off (door/cable watches
+    // can hold it 15 min, tripping the base idle alert), and charge states poll with the car off.
+    SetAwake(state == PollState::DRIVING);
 
     PollSetState(state);
 }
