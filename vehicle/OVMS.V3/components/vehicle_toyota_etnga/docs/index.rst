@@ -233,7 +233,8 @@ diagnosing behaviour.
      - Any CAN2 frame, or a 12V rising edge
      - A small keep-alive set: control mode and charge lid, park-brake status, the cable-seated
        signal and the pack capacity arrays.  Two watchdogs bound how long this can last — 5
-       minutes if the charge door never opens, 15 minutes if it opened but no cable follows.
+       minutes if the charge door never opens, 15 minutes if it is opened and left open with no
+       cable.  Closing the door without plugging in drops back to the 5-minute limit.
    * - ``DRIVING``
      - The vehicle reports its control mode as driving
      - The full driving set at 1 to 120 s: speed, gear, odometer, throttle and brakes, pack
@@ -266,9 +267,9 @@ mid-wait, the removal is reconciled on the next wake, and the session is closed 
 ``ms_v_charge_state`` follows the charge states: ``prepared`` in ``CHARGE_HANDSHAKE``,
 ``charging`` in ``CHARGE_AC`` and ``CHARGE_DC``, ``stopped`` in ``CHARGE_WAIT``, and ``done`` on
 returning to ``AWAKE`` after energy was delivered (empty if the session was cancelled before it
-started).  Note that ``v.e.awake`` reads ``false`` in every charge state — the car is not
-switched on — which is what stops the periodic "Vehicle is idling" notification from firing
-during a charge.
+started).  Note that ``v.e.awake`` is ``true`` only in ``DRIVING`` and reads ``false`` in
+``AWAKE`` and every charge state — the car is not switched on — which is what stops the periodic
+"Vehicle is idling" notification from firing while parked or charging.
 
 ------------
 Poll targets
