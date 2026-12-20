@@ -124,6 +124,12 @@ void ccDisableTimer(TimerHandle_t timer)
   nl->CcDisableTimer();
   }
 
+void bodyCommandTimer(TimerHandle_t timer)
+  {
+  OvmsVehicleNissanLeaf* nl = (OvmsVehicleNissanLeaf*) pvTimerGetTimerID(timer);
+  nl->BodyCommandTimer();
+  }
+
 // The published battery types are...
 // ZE0 - 24kWh (3 variants 2011-12, 2013-14, 2015)
 // AZE0 - 24kWh (2 variants 2013-15, 2015), 30kWh
@@ -224,6 +230,7 @@ OvmsVehicleNissanLeaf::OvmsVehicleNissanLeaf()
   m_climate_fan_only = MyMetrics.InitBool("xnl.cc.fan.only", SM_STALE_MIN, false);
   m_climate_remoteheat = MyMetrics.InitBool("xnl.cc.remoteheat", SM_STALE_MIN, false);
   m_climate_remotecool = MyMetrics.InitBool("xnl.cc.remotecool", SM_STALE_MIN, false);
+  m_climate_reardefrost = MyMetrics.InitBool("xnl.cc.reardefrost", SM_STALE_MIN, false);
   m_climate_rqinprogress = MyMetrics.InitBool("xnl.cc.rqinprogress", SM_STALE_MIN, false);
   m_charge_state_previous = MyMetrics.InitString("xnl.v.c.state.previous", SM_STALE_HIGH, 0);
   m_charge_user_notified = MyMetrics.InitString("xnl.v.c.event.notification", SM_STALE_HIGH, 0);
@@ -233,6 +240,7 @@ OvmsVehicleNissanLeaf::OvmsVehicleNissanLeaf()
   m_qc_relay_status = MyMetrics.InitFloat("xnl.v.c.relay.qc", SM_STALE_HIGH, 0);
   m_ac_relay_status = MyMetrics.InitFloat("xnl.v.c.relay.ac", SM_STALE_HIGH, 0);
   m_charge_mode = MyMetrics.InitInt("xnl.v.c.mode.raw", SM_STALE_HIGH, 0);
+  m_connector_lock = MyMetrics.InitString("xnl.v.c.lock.switch", SM_STALE_HIGH, 0);
   MyMetrics.InitBool("v.e.on", SM_STALE_MIN, false);
   MyMetrics.InitBool("v.e.awake", SM_STALE_MID, false);
   MyMetrics.InitBool("v.e.locked", SM_STALE_MID, false);
@@ -259,6 +267,7 @@ OvmsVehicleNissanLeaf::OvmsVehicleNissanLeaf()
   m_remoteCommandTimer = xTimerCreate("Nissan Leaf Remote Command", 100 / portTICK_PERIOD_MS, pdTRUE, this, remoteCommandTimer);
   m_ccDisableTimer = xTimerCreate("Nissan Leaf CC Disable", 1000 / portTICK_PERIOD_MS, pdFALSE, this, ccDisableTimer);
   m_MITMstop = xTimerCreate("Nissan Leaf MITM Chargestop Disable", 1000 / portTICK_PERIOD_MS, pdFALSE, this, MITMDisableTimerCallback);
+  m_bodyCommandTimer = xTimerCreate("Nissan Leaf Body Command", 100 / portTICK_PERIOD_MS, pdTRUE, this, bodyCommandTimer);
 
   //load custom shell commands
   CommandInit();
@@ -337,11 +346,11 @@ void OvmsVehicleNissanLeaf::SetCan2Mcp2515Filter(canbus* bus, bool enable)
       cfg.filter[0].b.sid = 0x355;  // covers 0x355 and 0x385
       cfg.filter[1].b.sid = 0x5a9;  // covers 0x5a9 and 0x5b9
 
-      // Mask 1 / filters 2-5: exact 11-bit ID match.
-      cfg.mask[1].b.sid = 0x7FF;
+      // Mask 1 / filters 2-5: bits 9,8 don't-care.
+      cfg.mask[1].b.sid = 0x4FF;
       cfg.filter[2].b.sid = 0x421;
       cfg.filter[3].b.sid = 0x5c5;
-      cfg.filter[4].b.sid = 0x60d;
+      cfg.filter[4].b.sid = 0x60d;  // covers 0x60d and 0x50d (ready lamp)
       cfg.filter[5].b.sid = 0x79a;
       }
     else
@@ -349,22 +358,23 @@ void OvmsVehicleNissanLeaf::SetCan2Mcp2515Filter(canbus* bus, bool enable)
       // AZE0 / pre-ZE1 Leaf.
       // The throttle (0x180) and footbrake (0x292) frames are intentionally
       // excluded all other CAN2 IDs handled by the AZE0 firmware are kept.
-      // The MCP2515 has only 6 filters / 2 masks, so 0x5a9 / 0x5b3 / 0x5b9
-      // share one filter and 0x5c5 / 0x79a use wider masks than ideal.  This
-      // accepts some additional 0x5xx / 0x7xx traffic but is the only way to
-      // admit every non-optional AZE0 frame with the available hardware.
+      // The MCP2515 has only 6 filters / 2 masks, so every filter is shared
+      // by several IDs and the masks are wider than ideal.  This accepts
+      // some additional traffic but is the only way to admit every
+      // non-optional AZE0 frame with the available hardware.
       //
-      // Mask 0 / filters 0-1: shared mask with bits 7,6,4 don't-care.
-      cfg.mask[0].b.sid = 0x72F;
-      cfg.filter[0].b.sid = 0x355;  // covers 0x355 (odometer units) and 0x385 (TPMS)
-      cfg.filter[1].b.sid = 0x60d;  // vehicle state (doors, locks, lights, start button)
+      // Mask 0 / filters 0-1: only bits 10,9,6,2 are compared.
+      cfg.mask[0].b.sid = 0x644;
+      cfg.filter[0].b.sid = 0x60d;  // covers 0x60d (doors, locks, lights, start button), 0x625 (lamp status)
+      cfg.filter[1].b.sid = 0x421;  // covers 0x421 (gear selector), 0x5a9 (range), 0x5b3 (instrument SOH),
+                                    // 0x5b9 (charge bars), 0x50a (charge port release), 0x510 (connector lock switch)
 
-      // Mask 1 / filters 2-5: shared mask with bits 4,3,2,1 don't-care.
-      cfg.mask[1].b.sid = 0x7E1;
-      cfg.filter[2].b.sid = 0x5a1;  // covers 0x5a9 (range), 0x5b3 (instrument SOH), 0x5b9 (charge bars)
-      cfg.filter[3].b.sid = 0x421;  // gear selector
-      cfg.filter[4].b.sid = 0x5c1;  // covers 0x5c5 (parking brake / odometer)
-      cfg.filter[5].b.sid = 0x780;  // covers 0x79a (charger ISOTP response ID, CHARGER_RXID)
+      // Mask 1 / filters 2-5: only bits 9,8,4,2,0 are compared.
+      cfg.mask[1].b.sid = 0x315;
+      cfg.filter[2].b.sid = 0x355;  // covers 0x355 (odometer units), 0x35d (BCM system control)
+      cfg.filter[3].b.sid = 0x385;  // covers 0x385 (TPMS), 0x765 (BCM ISOTP response ID)
+      cfg.filter[4].b.sid = 0x5c5;  // covers 0x5c5 (parking brake / odometer), 0x50d (ready lamp)
+      cfg.filter[5].b.sid = 0x79a;  // covers 0x79a (charger ISOTP response ID, CHARGER_RXID), 0x358 (alarm)
       }
     }
     else
@@ -404,6 +414,12 @@ void OvmsVehicleNissanLeaf::CommandInit()
     "Where <request> includes mode (01, 02, 09, 10, 1A, 21 or 22) and pid.\n"
     "Example: 79B 7BB 2101", 3, 3);
   cmd_can2->RegisterCommand("broadcast", "Send OBD2 request as broadcast", shell_obd_request, "<request>", 1, 1);
+
+  // Body commands, all gated on config xnl/control.enabled
+  cmd_xnl->RegisterCommand("chargeport", "Open chargeport", shell_body_command);
+  cmd_xnl->RegisterCommand("horn", "Sound the horn", shell_body_command);
+  cmd_xnl->RegisterCommand("flash", "Flash the exterior lights", shell_body_command);
+  cmd_xnl->RegisterCommand("buzzer", "Sound the key warning buzzer", shell_body_command);
   }
 
 
@@ -1118,10 +1134,8 @@ void OvmsVehicleNissanLeaf::IncomingFrameCan1(CAN_frame_t* p_frame)
         { // pad leading 1s for 2s complement signed
         nl_mot_torq = nl_mot_torq | 0xf800;
         }
-      if ( (d[4] & 0x40) == 0x40 ) // indicates negative value
-        { // pad leading 1s for 2s complement signed
-        nl_rpm = nl_rpm | 0x8000;
-        }
+      if ( nl_rpm == 0x7fff || nl_rpm == 0x7ffe )
+        break;
       nl_rpm = nl_rpm / 2;
       nl_mot_torq = nl_mot_torq / 2; // guess based on rpm
       StandardMetrics.ms_v_mot_rpm  ->SetValue(nl_rpm);
@@ -1153,6 +1167,8 @@ void OvmsVehicleNissanLeaf::IncomingFrameCan1(CAN_frame_t* p_frame)
 
       // voltage is 10 bits unsigned big endian starting at bit 16
       int16_t nl_battery_voltage = ((uint16_t) d[2] << 2) | (d[3] & 0xc0) >> 6;
+      // the LBC sends filler (voltage all ones) for about 0.6s after waking up
+      if (nl_battery_voltage == 0x3ff) break;
       float battery_voltage = nl_battery_voltage / 2.0f;
 
       // Power (in kw) resulting from voltage and current
@@ -1231,8 +1247,11 @@ void OvmsVehicleNissanLeaf::IncomingFrameCan1(CAN_frame_t* p_frame)
     case 0x1dc:
     { // additional HVBAT messages see https://github.com/dalathegreat/leaf_can_bus_messages
       // power into and out of battery while driving
-      m_battery_out_power_limit->SetValue( ( d[0] << 2 | d[1] >> 6 ) / 4.0 );
-      m_battery_in_power_limit->SetValue( ( (d[1] & 0x3f) << 2 | d[2] >> 4 ) / 4.0 );
+      // both are 10 bit fields, 0x3ff = no value
+      uint16_t nl_out_limit = d[0] << 2 | d[1] >> 6;
+      uint16_t nl_in_limit = (d[1] & 0x3f) << 4 | d[2] >> 4;
+      if (nl_out_limit != 0x3ff) m_battery_out_power_limit->SetValue( nl_out_limit / 4.0 );
+      if (nl_in_limit != 0x3ff) m_battery_in_power_limit->SetValue( nl_in_limit / 4.0 );
       // max allowed power into battery whilst charging, changes with SOC, temp etc
       m_battery_chargerate_max->SetValue( ( (d[2] & 0x0f) << 6 | d[3] >> 2 ) / 10.0 );
     }
@@ -1689,7 +1708,7 @@ void OvmsVehicleNissanLeaf::IncomingFrameCan1(CAN_frame_t* p_frame)
       {
         // This was only tagged on Battery Type 1 (24kWh) but it is also valid for Type 2 (30kWh, 40kWh, 62kWh)
         //if (m_battery_type->AsInt(0) == BATTERY_TYPE_1_24kWh) {
-          uint8_t soh = (d[4] >> 1 & 0xF7);
+          uint8_t soh = d[4] >> 1;
           m_soh_instrument->SetValue(soh);
           ESP_LOGD(TAG, "IncomingFrameCan1 SOH: %d", soh);
           if (!MyConfig.GetParamValueBool("xnl", "soh.newcar", false))
@@ -1961,25 +1980,19 @@ void OvmsVehicleNissanLeaf::IncomingFrameCan1(CAN_frame_t* p_frame)
 void OvmsVehicleNissanLeaf::IncomingFrameCan2(CAN_frame_t* p_frame)
   { // CAN2 is connected to CAR-CAN
   uint8_t *d = p_frame->data.u8;
+  m_can2_rx_time = esp_log_timestamp();
 
   switch (p_frame->MsgID)
     {
-    /* These are no longer received due to the hardware filter
-    Leaving the code here for reference.  This could be removed 
+    /* This is no longer received due to the hardware filter
+    Leaving the code here for reference.  This could be removed
     once we are confident that we've address all issues arrising
-    from the removal.  For example the foot barke forms part of the
-    logic to determine the state of the car.
+    from the removal.
 
     case 0x180: // Filtered out by CAN RX filter on ZE1
       if (d[5] != 0xff)
         {
         StandardMetrics.ms_v_env_throttle->SetValue(d[5] / 2.00);
-        }
-      break;
-    case 0x292: // Filtered out by CAN RX filter on ZE1
-      if (d[6] != 0xff)
-        {
-        StandardMetrics.ms_v_env_footbrake->SetValue(d[6] / 1.39);
         }
       break;
     */
@@ -1996,6 +2009,31 @@ void OvmsVehicleNissanLeaf::IncomingFrameCan2(CAN_frame_t* p_frame)
         m_odometer_units = Kilometers;
         }
       ESP_LOGV(TAG, "IncomingFrameCan2 odometer units: %s", m_odometer_units == Miles ? "Miles" : "Kilometers");
+      break;
+    case 0x358:
+      // Alarm state from the BCM. Only used on 2013+ cars.
+      if (MyConfig.GetParamValueInt("xnl", "modelyear", DEFAULT_MODEL_YEAR) >= 2013)
+        {
+        // byte 1 bit 3 clear = alarm armed
+        bool armed = (d[1] & 0x08) == 0;
+        if (armed != m_alarm_armed)
+          {
+          m_alarm_armed = armed;
+          MyEvents.SignalEvent(armed ? "vehicle.alarm.armed" : "vehicle.alarm.unarmed", NULL);
+          }
+        // byte 4 bit 2 = theft alarm triggered
+        StandardMetrics.ms_v_env_alarm->SetValue(d[4] & 0x04);
+        }
+      break;
+    case 0x35d:
+      // keep the system control frame of the BCM for the body command heartbeat
+      memcpy(m_bcm_control, d, 8);
+      m_bcm_control_time = m_can2_rx_time;
+      // Rear defogger relay request from the BCM. Only used on 2013+ cars.
+      if (MyConfig.GetParamValueInt("xnl", "modelyear", DEFAULT_MODEL_YEAR) >= 2013)
+        {
+        m_climate_reardefrost->SetValue(d[0] & 0x06);
+        }
       break;
     case 0x385: 
       if (d[2]) StandardMetrics.ms_v_tpms_pressure->SetElemValue(MS_V_TPMS_IDX_FL, d[2] / 4.0, PSI);
@@ -2032,6 +2070,43 @@ void OvmsVehicleNissanLeaf::IncomingFrameCan2(CAN_frame_t* p_frame)
           break;
         }
       ESP_LOGV(TAG, "IncomingFrameCan2 Gear: %d", StandardMetrics.ms_v_env_gear->AsInt());
+      break;
+    case 0x50a:
+      // byte 5 reads 1 while the VCM releases the charge port lid
+      if (d[5] == 0x01)
+        {
+        m_lid_release_time = m_can2_rx_time | 1;
+        }
+      break;
+    case 0x50d:
+      {
+      // Ready lamp: 2 while the car is ready to drive.
+      bool ready = (d[2] >> 6) == 2;
+      if (ready != m_ready)
+        {
+        m_ready = ready;
+        vehicle_nissanleaf_car_on(ready);
+        }
+      }
+      break;
+    case 0x510:
+      // Position of the charge connector lock switch. Only used on 2013+ cars.
+      // The state of the latch itself is not on the bus.
+      if (MyConfig.GetParamValueInt("xnl", "modelyear", DEFAULT_MODEL_YEAR) >= 2013)
+        {
+        switch ((d[4] >> 1) & 3)
+          {
+          case 1:
+            m_connector_lock->SetValue("auto");
+            break;
+          case 2:
+            m_connector_lock->SetValue("lock");
+            break;
+          case 3:
+            m_connector_lock->SetValue("unlock");
+            break;
+          }
+        }
       break;
     case 0x5a9:  
       {
@@ -2093,6 +2168,7 @@ void OvmsVehicleNissanLeaf::IncomingFrameCan2(CAN_frame_t* p_frame)
       ESP_LOGV(TAG, "IncomingFrameCan2 Odometer: %f %s", StandardMetrics.ms_v_pos_odometer->AsFloat(m_odometer_units), m_odometer_units == Miles ? "mi" : "km");
       break;
     case 0x60d:
+      m_bcm_state_time = m_can2_rx_time;
       StandardMetrics.ms_v_door_trunk->SetValue(d[0] & 0x80);
       StandardMetrics.ms_v_door_rr->SetValue(d[0] & 0x40);
       StandardMetrics.ms_v_door_rl->SetValue(d[0] & 0x20);
@@ -2100,12 +2176,6 @@ void OvmsVehicleNissanLeaf::IncomingFrameCan2(CAN_frame_t* p_frame)
       StandardMetrics.ms_v_door_fl->SetValue(d[0] & 0x08);
       StandardMetrics.ms_v_env_headlights->SetValue((d[0] & 0x02) | // dip beam
                                                     (d[1] & 0x08)); // main beam
-      /* d[1] bits 1 and 2 indicate Start button states:
-       *   No brake:   off -> accessory -> on -> off
-       *   With brake: [off, accessory, on] -> ready to drive -> off
-       * Using "ready to drive" state to set ms_v_env_on seems sensible,
-       * though maybe "on, not ready to drive" should also count.
-       */
        // The two lock bits are 0x10 driver door and 0x08 other doors.
        // We should only say "locked" if both are locked.
        // change to only check driver door, on AZE0 0x08 not always 1 when locked
@@ -2122,18 +2192,18 @@ void OvmsVehicleNissanLeaf::IncomingFrameCan2(CAN_frame_t* p_frame)
       switch ((d[1]>>1) & 3)
         {
         case 0: // off
+          // Before 2013 the ready lamp stops when the car is off, so clear the flag here.
+          // Not on later cars: a late ready lamp frame would turn the car on again.
+          if (m_ready && !cfg_ze1 && MyConfig.GetParamValueInt("xnl", "modelyear", DEFAULT_MODEL_YEAR) < 2013)
+            {
+            m_ready = false;
+            }
           vehicle_nissanleaf_car_on(false);
           break;
         case 1: // accessory
         case 2: // on (not ready to drive)
-          StandardMetrics.ms_v_env_awake->SetValue(true);
-          break;
         case 3: // ready to drive, is triggered on unlock
           StandardMetrics.ms_v_env_awake->SetValue(true);
-          if (StandardMetrics.ms_v_env_footbrake->AsFloat() > 0) //check footbrake to avoid false positive
-            {
-            vehicle_nissanleaf_car_on(true);
-            }
           break;
         }
       ESP_LOGV(TAG, "IncomingFrameCan2 Start button: %d, Locked: %d, Headlights: %d", (d[1]>>1) & 3, StandardMetrics.ms_v_env_locked->AsBool(), StandardMetrics.ms_v_env_headlights->AsBool());
@@ -2306,6 +2376,14 @@ void OvmsVehicleNissanLeaf::Ticker1(uint32_t ticker)
   // Update any derived values
   // Energy used varies a lot during driving
   HandleEnergy();
+
+  // result of a lock or unlock body command that needs attention
+  const char* alert = m_body_alert;
+  if (alert)
+    {
+    m_body_alert = NULL;
+    MyNotify.NotifyString("alert", "v-nissanleaf.lock.status", alert);
+    }
   }
 
 /**
@@ -2924,13 +3002,38 @@ OvmsVehicle::vehicle_command_t OvmsVehicleNissanLeaf::CommandClimateControl(bool
   return RemoteCommandHandler(climatecontrolon ? ENABLE_CLIMATE_CONTROL : DISABLE_CLIMATE_CONTROL);
   }
 
+// 2013-2015 cars ignore the TCU lock and unlock frames, the BCM does it with a body command
+static bool UseBodyLock()
+  {
+  int model_year = MyConfig.GetParamValueInt("xnl", "modelyear", DEFAULT_MODEL_YEAR);
+  return MyConfig.GetParamValueBool("xnl", "control.enabled", false) && model_year >= 2013 && model_year <= 2015;
+  }
+
 OvmsVehicle::vehicle_command_t OvmsVehicleNissanLeaf::CommandLock(const char* pin)
   {
+  if (!PinCheck(pin))
+    {
+    ESP_LOGE(TAG, "Lock: PIN check failed");
+    return Fail;
+    }
+  if (UseBodyLock())
+    {
+    return BodyCommandStart(BODY_LOCK);
+    }
   return RemoteCommandHandler(LOCK_DOORS);
   }
 
 OvmsVehicle::vehicle_command_t OvmsVehicleNissanLeaf::CommandUnlock(const char* pin)
   {
+  if (!PinCheck(pin))
+    {
+    ESP_LOGE(TAG, "Unlock: PIN check failed");
+    return Fail;
+    }
+  if (UseBodyLock())
+    {
+    return BodyCommandStart(BODY_UNLOCK);
+    }
   return RemoteCommandHandler(UNLOCK_DOORS);
   }
 

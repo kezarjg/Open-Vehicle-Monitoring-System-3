@@ -224,20 +224,64 @@ void OvmsVehicleSmartEQ::HandleTripcounter(){
 
 void OvmsVehicleSmartEQ::HandleServerCon(){
   // Handle Server connection
-  bool modem_off = (MyPeripherals && MyPeripherals->m_cellular_modem &&
-                    MyPeripherals->m_cellular_modem->GetPowerMode() == Off);
+#if defined(CONFIG_OVMS_COMP_WIFI) || defined(CONFIG_OVMS_COMP_CELLULAR)
+  if (m_reboot_time <= 0)
+    return;
 
-  if (modem_off || StdMetrics.ms_s_v2_connected->AsBool() || StdMetrics.ms_s_v3_connected->AsBool()) 
+  bool wifi_off = true;
+#if defined(CONFIG_OVMS_COMP_WIFI)
+  if (MyPeripherals && MyPeripherals->m_esp32wifi)
+    wifi_off = (MyPeripherals->m_esp32wifi->GetPowerMode() == Off ||
+                MyPeripherals->m_esp32wifi->GetMode() == ESP32WIFI_MODE_OFF);
+#endif
+
+  bool modem_off = true;
+#if defined(CONFIG_OVMS_COMP_CELLULAR)
+  if (MyPeripherals && MyPeripherals->m_cellular_modem)
+    modem_off = (MyPeripherals->m_cellular_modem->GetPowerMode() == Off);
+#endif
+
+  // Ignore restart if both WiFi and modem are off
+  if (wifi_off && modem_off)
     {
-    m_reboot_ticker = m_reboot_time; // reset reboot ticker when server connection is detected or cellular is off by power management/user
-    ESP_LOGD(TAG, "Server connection detected, reboot ticker reset to %d", m_reboot_time);
-    }
-  else if (m_reboot_ticker > 0 && --m_reboot_ticker == 0) 
-    {
-    MyNetManager.RestartNetwork();
     m_reboot_ticker = m_reboot_time;
-    ESP_LOGD(TAG, "Server connection lost for %d seconds, restarting network", m_reboot_time);
+    ESP_LOGD(TAG, "WiFi and modem off, network restart ignored");
+    return;
     }
+
+  bool v2_started = (MyOvmsServerV2 != NULL);
+  bool v2_connected = v2_started && StdMetrics.ms_s_v2_connected->AsBool();
+  bool v2_disconnected = v2_started && !v2_connected;
+
+  bool v3_started = (MyOvmsServerV3 != NULL);
+  bool v3_connected = v3_started && StdMetrics.ms_s_v3_connected->AsBool();
+  bool v3_disconnected = v3_started && !v3_connected;
+
+  if (v2_disconnected || v3_disconnected)
+    {
+    if (m_reboot_ticker <= 0)
+      m_reboot_ticker = m_reboot_time;
+
+    if (--m_reboot_ticker == 0) 
+      {
+      if (v2_disconnected && MyOvmsServerV2)
+        MyOvmsServerV2->Reconnect(5);
+      if (v3_disconnected && MyOvmsServerV3)
+        {
+        MyOvmsServerV3->Disconnect();
+        MyOvmsServerV3->m_connretry = 5;
+        }
+      MyNetManager.RestartNetwork();
+      m_reboot_ticker = m_reboot_time;
+      ESP_LOGD(TAG, "Server connection lost for %d minutes, restarting network", m_reboot_time);
+      }
+    }
+  else
+    {
+    m_reboot_ticker = m_reboot_time; // reset reboot ticker when all started servers are connected
+    ESP_LOGD(TAG, "Server connection active/detected, reboot ticker reset to %d", m_reboot_time);
+    }
+#endif
 }
 
 /**
@@ -245,6 +289,13 @@ void OvmsVehicleSmartEQ::HandleServerCon(){
  * Called once per 10 seconds from Ticker10
  */
 void OvmsVehicleSmartEQ::HandleCharging() {
+  if (!IsChargingEQ()) 
+    return; // Skip if not charging
+  if (m_poll_state != POLLSTATE_CHARGING && !m_poll_cooldown) 
+    {
+    smartCoolDownPolling(5);
+    smartOBDpolling(true); // ensure OBD polling is active during charging
+    }
   ESP_LOGD(TAG, "HandleCharging()");
   float act_soc         = StdMetrics.ms_v_bat_soc->AsFloat(0.0f);
   float limit_soc       = StdMetrics.ms_v_charge_limit_soc->AsFloat(0.0f);
@@ -254,52 +305,29 @@ void OvmsVehicleSmartEQ::HandleCharging() {
   float charge_current  = fabs(StdMetrics.ms_v_bat_current->AsFloat(0.0f));
   float energy = fabs(StdMetrics.ms_v_bat_power->AsFloat(0.0f) / 3600.0f);
   float charged = StdMetrics.ms_v_charge_kwh->AsFloat(0.0f);
-
+  // cap limit_soc to 100% to avoid negative remaining time calculations)
+  if(limit_soc > 99.0f || limit_soc < 10.0f) 
+    limit_soc = 100.0f;
+  // If limit_range is set, then calculate remaining time to that range
+  if (limit_range > 10.0f && max_range > 10.0f)
+    limit_soc = limit_range / max_range * 100.0f;
   // Check if we have what is needed to calculate energy and remaining minutes
   if (charge_voltage > 0.0f && charge_current > 0.0f) 
     {
     // Update energy taken
     StdMetrics.ms_v_charge_kwh->SetValue( charged + energy);
-    // If no limits are set, then calculate remaining time to full charge
-    if (limit_soc <= 0.0f && limit_range <= 0.0f) 
+    int remaining_soc = calcMinutesRemaining(limit_soc, charge_voltage, charge_current);
+    if (act_soc >= limit_soc && !m_notifySOClimit) 
       {
-      // If the charge power is above 12kW, then use the OBD duration value
-      if(StdMetrics.ms_v_charge_power->AsFloat(0.0f) > 12.0f)
-        {
-        StdMetrics.ms_v_charge_duration_full->SetValue(mt_obd_duration->AsInt(0));
-        ESP_LOGV(TAG, "Time remaining: %d mins to 100%% soc", mt_obd_duration->AsInt(0));
-        } 
-      else 
-        {
-        float soc100 = 100.0f;
-        int remaining_soc = calcMinutesRemaining(soc100, charge_voltage, charge_current);
-        StdMetrics.ms_v_charge_duration_full->SetValue(remaining_soc, Minutes);
-        ESP_LOGV(TAG, "Time remaining: %d mins to %0.0f%% soc", remaining_soc, soc100);
-        }
-      }    
-    // if limit_soc is set, then calculate remaining time to limit_soc
-    if (limit_soc > 0.0f) 
-      {
-      int minsremaining_soc = calcMinutesRemaining(limit_soc, charge_voltage, charge_current);
-
-      StdMetrics.ms_v_charge_duration_soc->SetValue(minsremaining_soc, Minutes);
-      ESP_LOGV(TAG, "Time remaining: %d mins to %0.0f%% soc", minsremaining_soc, limit_soc);
-      if (act_soc >= limit_soc && !m_notifySOClimit) 
-        {
-        m_notifySOClimit = true;
-        StdMetrics.ms_v_charge_duration_soc->SetValue(0, Minutes);
-        ESP_LOGV(TAG, "Time remaining: 0 mins to %0.0f%% soc (already above limit)", limit_soc);
-        NotifySOClimit();
-        }
+      m_notifySOClimit = true;
+      StdMetrics.ms_v_charge_duration_soc->SetValue(0, Minutes);
+      ESP_LOGV(TAG, "Time remaining: 0 mins to %0.0f%% soc (already above limit)", limit_soc);
+      NotifySOClimit();
       }
-    // If limit_range is set, then calculate remaining time to that range
-    if (limit_range > 0.0f && max_range > 0.0f) 
+    else
       {
-      float range_soc           = limit_range / max_range * 100.0f;
-      int   minsremaining_range = calcMinutesRemaining(range_soc, charge_voltage, charge_current);
-
-      StdMetrics.ms_v_charge_duration_range->SetValue(minsremaining_range, Minutes);
-      ESP_LOGV(TAG, "Time remaining: %d mins for %0.0f km (%0.0f%% soc)", minsremaining_range, limit_range, range_soc);
+      StdMetrics.ms_v_charge_duration_full->SetValue(remaining_soc, Minutes);
+      ESP_LOGV(TAG, "Time remaining: %d mins to %0.0f%% soc", remaining_soc, limit_soc);
       }
     }
 }

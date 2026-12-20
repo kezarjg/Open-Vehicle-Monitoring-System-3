@@ -35,11 +35,13 @@ static const char *TAG = "esp32wifi";
 #include <string>
 #include <lwip/inet.h>
 #include <lwip/dns.h>
+#include "rom/crc.h"
 #include "esp32wifi.h"
 #include "esp_wifi.h"
 #include "ovms.h"
 #include "ovms_config.h"
 #include "ovms_peripherals.h"
+#include "ovms_netmanager.h"
 #include "ovms_events.h"
 #include "metrics_standard.h"
 #include "ovms_notify.h"
@@ -116,12 +118,14 @@ void wifi_mode_client(int verbosity, OvmsWriter* writer, OvmsCommand* cmd, int a
     return;
     }
 
-  std::string password = MyConfig.GetParamValue("wifi.ssid", argv[0]);
-  if (password.empty())
+  if (!MyConfig.IsDefined("wifi.ssid", argv[0]))
     {
-    writer->puts("Error: SSID password must be defined in config wifi.ssid");
+    writer->puts("Error: SSID must be defined in config wifi.ssid (use '-' as password for open networks)");
     return;
     }
+  std::string password = MyConfig.GetParamValue("wifi.ssid", argv[0]);
+  if (password == "-" || password == "OPEN")
+    password = "";
 
   if (argc == 1)
     {
@@ -224,12 +228,14 @@ void wifi_mode_apclient(int verbosity, OvmsWriter* writer, OvmsCommand* cmd, int
   if (argc >= 2 && argv[1][0])
     {
     stassid = argv[1];
-    stapassword = MyConfig.GetParamValue("wifi.ssid", argv[1]);
-    if (stapassword.empty())
+    if (!MyConfig.IsDefined("wifi.ssid", argv[1]))
       {
-      writer->puts("Error: SSID password must be defined in config wifi.ssid");
+      writer->puts("Error: SSID must be defined in config wifi.ssid (use '-' as password for open networks)");
       return;
       }
+    stapassword = MyConfig.GetParamValue("wifi.ssid", argv[1]);
+    if (stapassword == "-" || stapassword == "OPEN")
+      stapassword = "";
     }
 
   if (argc >= 3)
@@ -424,7 +430,11 @@ esp32wifi::esp32wifi(const char* name)
   m_sta_connected = false;
   m_sta_rssi = -1270;
   m_good_signal = false;
+  m_sta_bad_signal = false;
+  m_manual_disconnect = false;
+  m_flap_timeout = 0;
   m_ap2client_active = false;
+  memset(m_flap_entries, 0, sizeof(m_flap_entries));
   memset(&m_wifi_ap_cfg,0,sizeof(m_wifi_ap_cfg));
   memset(&m_wifi_sta_cfg,0,sizeof(m_wifi_sta_cfg));
   memset(&m_mac_ap,0,sizeof(m_mac_ap));
@@ -503,11 +513,17 @@ void esp32wifi::AutoInit()
       }
     else
       {
-      stapassword = MyConfig.GetParamValue("wifi.ssid", stassid);
-      if (stapassword.empty())
-        ESP_LOGE(TAG, "AutoInit: no password set for SSID %s, mode inhibited", stassid.c_str());
+      if (!MyConfig.IsDefined("wifi.ssid", stassid))
+        {
+        ESP_LOGE(TAG, "AutoInit: SSID %s not defined in wifi.ssid, mode inhibited", stassid.c_str());
+        }
       else
+        {
+        stapassword = MyConfig.GetParamValue("wifi.ssid", stassid);
+        if (stapassword == "-" || stapassword == "OPEN")
+          stapassword = "";
         StartClientMode(stassid, stapassword);
+        }
       }
     }
   else if (mode == "apclient")
@@ -531,10 +547,15 @@ void esp32wifi::AutoInit()
     stassid = MyConfig.GetParamValue("auto", "wifi.ssid.client");
     if (!stassid.empty())
       {
-      stapassword = MyConfig.GetParamValue("wifi.ssid", stassid);
-      if (stapassword.empty())
+      if (!MyConfig.IsDefined("wifi.ssid", stassid))
         {
-        ESP_LOGE(TAG, "AutoInit: Wifi client password must be specified for SSID %s", stassid.c_str());
+        ESP_LOGE(TAG, "AutoInit: Wifi client SSID %s not defined in wifi.ssid", stassid.c_str());
+        }
+      else
+        {
+        stapassword = MyConfig.GetParamValue("wifi.ssid", stassid);
+        if (stapassword == "-" || stapassword == "OPEN")
+          stapassword = "";
         }
       }
 
@@ -548,6 +569,7 @@ void esp32wifi::AutoInit()
 void esp32wifi::Restart()
   {
   ESP_LOGI(TAG, "Restart");
+  ResetFlapPause();
   if (m_poweredup)
     PowerDown();
   PowerUp();
@@ -609,6 +631,7 @@ void esp32wifi::PowerDown()
 void esp32wifi::StartClientMode(std::string ssid, std::string password, uint8_t* bssid)
   {
   m_sta_reconnect = 0;
+  ResetFlapPause();
 
   // mode reconfiguration?
   if (m_mode == ESP32WIFI_MODE_AP || m_mode == ESP32WIFI_MODE_APCLIENT || m_sta_connected)
@@ -643,6 +666,7 @@ void esp32wifi::StartClientMode(std::string ssid, std::string password, uint8_t*
   esp_wifi_scan_stop();
 
   ESP_ERROR_CHECK(esp_wifi_set_mode(WIFI_MODE_STA));
+  SetSTAWifiMAC(m_sta_ssid);
   memset(&m_wifi_sta_cfg,0,sizeof(m_wifi_sta_cfg));
   strcpy((char*)m_wifi_sta_cfg.sta.ssid, m_sta_ssid.c_str());
   strcpy((char*)m_wifi_sta_cfg.sta.password, m_sta_password.c_str());
@@ -660,6 +684,7 @@ void esp32wifi::StartClientMode(std::string ssid, std::string password, uint8_t*
 void esp32wifi::StartAccessPointMode(std::string ssid, std::string password)
   {
   m_sta_reconnect = 0;
+  ResetFlapPause();
 
   // mode reconfiguration?
   if (m_mode == ESP32WIFI_MODE_CLIENT || m_mode == ESP32WIFI_MODE_APCLIENT)
@@ -710,6 +735,7 @@ void esp32wifi::StartAccessPointMode(std::string ssid, std::string password)
 void esp32wifi::StartAccessPointClientMode(std::string apssid, std::string appassword, std::string stassid, std::string stapassword, uint8_t* stabssid)
   {
   m_sta_reconnect = 0;
+  ResetFlapPause();
 
   // mode reconfiguration?
   if (m_mode == ESP32WIFI_MODE_CLIENT || m_mode == ESP32WIFI_MODE_AP || m_sta_connected)
@@ -751,6 +777,7 @@ void esp32wifi::StartAccessPointClientMode(std::string apssid, std::string appas
 
   ESP_ERROR_CHECK(esp_wifi_set_mode(WIFI_MODE_APSTA));
   SetAPWifiBW();
+  SetSTAWifiMAC(m_sta_ssid);
 
   memset(&m_wifi_ap_cfg,0,sizeof(m_wifi_ap_cfg));
   m_wifi_ap_cfg.ap.ssid_len = 0;
@@ -777,7 +804,7 @@ void esp32wifi::StartAccessPointClientMode(std::string apssid, std::string appas
   // connection started in EventWifiStaState()
   }
 
-void esp32wifi::Reconnect(OvmsWriter* writer)
+void esp32wifi::Reconnect(OvmsWriter* writer, int delay_secs /*=1*/)
   {
   if (m_mode != ESP32WIFI_MODE_CLIENT && m_mode != ESP32WIFI_MODE_APCLIENT)
     {
@@ -789,15 +816,21 @@ void esp32wifi::Reconnect(OvmsWriter* writer)
     }
 
   if (writer)
+    {
+    ResetFlapPause();
+    m_manual_disconnect = true;
     writer->puts("Starting Wifi client reconnect.");
+    }
   else
+    {
     ESP_LOGI(TAG, "Reconnect: starting Wifi client reconnect");
+    }
+  // schedule the reconnect via EventTimer1():
+  m_sta_reconnect = monotonictime + (delay_secs > 0 ? delay_secs : 1);
   if (!m_sta_connected)
     {
     // not connected, but a connect attempt may be running (potentially stuck), stop it:
     esp_wifi_disconnect();
-    // schedule the reconnect via EventTimer1():
-    m_sta_reconnect = monotonictime + 1;
     }
   else
     {
@@ -816,6 +849,9 @@ void esp32wifi::StopStation()
   {
   OvmsRecMutexLock exclusive(&m_mutex);
 
+  m_manual_disconnect = true;
+  ResetFlapPause();
+
   if (m_mode != ESP32WIFI_MODE_OFF)
     {
     ESP_LOGI(TAG, "Stopping WIFI station");
@@ -830,6 +866,8 @@ void esp32wifi::StopStation()
 
   m_sta_reconnect = 0;
   m_sta_connected = false;
+  m_sta_bad_signal = false;
+  m_manual_disconnect = false;
 
   memset(&m_wifi_ap_cfg,0,sizeof(m_wifi_ap_cfg));
   memset(&m_wifi_sta_cfg,0,sizeof(m_wifi_sta_cfg));
@@ -863,6 +901,8 @@ void esp32wifi::AP2ClientSwitch() {
     ESP_LOGI(TAG, "WiFi AP2Client switch initiated");
     std::string wifi_ssid_client = MyConfig.GetParamValue("auto", "wifi.ssid.client", "");
     std::string wifi_pass_client = MyConfig.GetParamValue("wifi.ssid", wifi_ssid_client);
+    if (wifi_pass_client == "-" || wifi_pass_client == "OPEN")
+      wifi_pass_client = "";
     vTaskDelay(pdMS_TO_TICKS(500)); // wifi task cleanup time
     StartClientMode(wifi_ssid_client, wifi_pass_client);
     }
@@ -1091,7 +1131,16 @@ void esp32wifi::UpdateNetMetrics()
   if (m_sta_connected && esp_wifi_sta_get_ap_info(&m_sta_ap_info) == ESP_OK)
     {
     int newrssi = m_sta_ap_info.rssi * 10;
-    m_sta_rssi = (m_sta_rssi * 3 + newrssi) / 4;
+    if (m_sta_rssi <= -1270)
+      m_sta_rssi = newrssi;
+    else
+      m_sta_rssi = (m_sta_rssi * 3 + newrssi) / 4;
+
+    float dbm_now = (float)m_sta_rssi / 10.0f;
+    if (dbm_now <= m_bad_dbm)
+      m_sta_bad_signal = true;
+    else if (dbm_now >= m_good_dbm)
+      m_sta_bad_signal = false;
     }
   else
     {
@@ -1132,9 +1181,66 @@ void esp32wifi::EventWifiGotIp(std::string event, void* data)
 
 bool esp32wifi::WifiHasIp()
   {
-  char numstr[150];
-  sprintf(numstr, IPSTR, IP2STR(&m_ip_info_sta.ip));
-  return strcmp(numstr, "0.0.0.0") == 1;
+  if (!m_poweredup || !m_sta_connected || (m_mode != ESP32WIFI_MODE_CLIENT && m_mode != ESP32WIFI_MODE_APCLIENT))
+    return false;
+#if ESP_IDF_VERSION_MAJOR >= 4
+  esp_netif_get_ip_info(esp_netif_get_handle_from_ifkey("WIFI_STA_DEF"), &m_ip_info_sta);
+#else
+  tcpip_adapter_get_ip_info(TCPIP_ADAPTER_IF_STA, &m_ip_info_sta);
+#endif
+  return (m_ip_info_sta.ip.addr != 0);
+  }
+
+bool esp32wifi::IsWifiOnline()
+  {
+  return MyNetManager.IsWifiOnline();
+  }
+
+static uint32_t wifi_ssid_crc(const char* ssid, size_t len)
+  {
+  if (!ssid || len == 0)
+    return 0;
+  uint32_t crc = crc32_le(0, (const uint8_t*)ssid, len);
+  return crc ? crc : 1;
+  }
+
+void esp32wifi::ResetFlapPause()
+  {
+  OvmsRecMutexLock exclusive(&m_mutex);
+  memset(m_flap_entries, 0, sizeof(m_flap_entries));
+  }
+
+bool esp32wifi::IsFlapPaused(const uint8_t* bssid, const char* ssid, uint32_t* remaining /*=nullptr*/)
+  {
+  OvmsRecMutexLock exclusive(&m_mutex);
+  if (m_flap_timeout <= 0 || !MyNetManager.m_connected_modem)
+    {
+    memset(m_flap_entries, 0, sizeof(m_flap_entries));
+    return false;
+    }
+
+  static const uint8_t zero_bssid[6] = {0, 0, 0, 0, 0, 0};
+  uint32_t ssid_crc = (ssid && ssid[0] != '\0') ? wifi_ssid_crc(ssid, strlen(ssid)) : 0;
+  for (size_t i = 0; i < WIFI_FLAP_MAX_ENTRIES; i++)
+    {
+    wifi_flap_entry_t& entry = m_flap_entries[i];
+    if (entry.cooldown_until == 0)
+      continue;
+    if (monotonictime >= entry.cooldown_until)
+      {
+      memset(&entry, 0, sizeof(entry));
+      continue;
+      }
+    bool entry_has_bssid = (memcmp(entry.bssid, zero_bssid, 6) != 0);
+    if ((bssid && entry_has_bssid && memcmp(bssid, entry.bssid, 6) == 0) ||
+        (!entry_has_bssid && entry.ssid_crc != 0 && ssid_crc != 0 && entry.ssid_crc == ssid_crc))
+      {
+      if (remaining)
+        *remaining = entry.cooldown_until - monotonictime;
+      return true;
+      }
+    }
+  return false;
   }
 
 void esp32wifi::EventWifiLostIp(std::string event, void* data)
@@ -1155,6 +1261,8 @@ void esp32wifi::EventWifiStaConnected(std::string event, void* data)
 
   m_sta_connected = true;
   m_sta_switching = false;                       // association resolved (incl. completed priority switch)
+  m_sta_bad_signal = false;
+  m_manual_disconnect = false;
   m_previous_reason = 0;
   UpdateNetMetrics();
 
@@ -1182,7 +1290,86 @@ void esp32wifi::EventWifiStaDisconnected(std::string event, void* data)
     m_previous_reason = disconn.reason;
     }
 
+  bool was_connected = m_sta_connected;
+  bool manual_disconn = m_manual_disconnect;
+  m_manual_disconnect = false;
+  float last_dbm = (float)m_sta_rssi / 10.0f;
+  bool bad_signal_drop = was_connected && !manual_disconn &&
+    (m_sta_bad_signal ||
+     (m_sta_rssi > -1270 && last_dbm <= m_bad_dbm) ||
+     disconn.reason == WIFI_REASON_BEACON_TIMEOUT);
+
+  if (bad_signal_drop && m_flap_timeout > 0 && MyNetManager.m_connected_modem)
+    {
+    static const uint8_t zero_bssid[6] = {0, 0, 0, 0, 0, 0};
+    uint8_t flap_bssid[6];
+    if (memcmp(disconn.bssid, zero_bssid, 6) != 0)
+      memcpy(flap_bssid, disconn.bssid, 6);
+    else if (memcmp(m_sta_ap_info.bssid, zero_bssid, 6) != 0)
+      memcpy(flap_bssid, m_sta_ap_info.bssid, 6);
+    else
+      memcpy(flap_bssid, m_wifi_sta_cfg.sta.bssid, 6);
+
+    std::string flap_ssid;
+    if (disconn.ssid_len > 0)
+      {
+      size_t ssid_len = (disconn.ssid_len <= sizeof(disconn.ssid)) ? disconn.ssid_len : sizeof(disconn.ssid);
+      flap_ssid.assign((const char*)disconn.ssid, ssid_len);
+      }
+    else
+      flap_ssid = GetSSID();
+
+    bool has_bssid = (memcmp(flap_bssid, zero_bssid, 6) != 0);
+    uint32_t flap_ssid_crc = wifi_ssid_crc(flap_ssid.data(), flap_ssid.size());
+    uint32_t cooldown_until = monotonictime + (uint32_t)m_flap_timeout * 60;
+
+      {
+      OvmsRecMutexLock exclusive(&m_mutex);
+      size_t slot = 0;
+      bool found = false;
+      for (size_t i = 0; i < WIFI_FLAP_MAX_ENTRIES; i++)
+        {
+        wifi_flap_entry_t& entry = m_flap_entries[i];
+        if (entry.cooldown_until > 0 && monotonictime >= entry.cooldown_until)
+          memset(&entry, 0, sizeof(entry));
+        if (entry.cooldown_until > 0)
+          {
+          bool entry_has_bssid = (memcmp(entry.bssid, zero_bssid, 6) != 0);
+          if ((has_bssid && entry_has_bssid && memcmp(entry.bssid, flap_bssid, 6) == 0) ||
+              (!has_bssid && !entry_has_bssid && entry.ssid_crc != 0 && flap_ssid_crc != 0 && entry.ssid_crc == flap_ssid_crc))
+            {
+            slot = i;
+            found = true;
+            break;
+            }
+          }
+        }
+      if (!found)
+        {
+        for (size_t i = 0; i < WIFI_FLAP_MAX_ENTRIES; i++)
+          {
+          if (m_flap_entries[i].cooldown_until == 0)
+            {
+            slot = i;
+            found = true;
+            break;
+            }
+          if (m_flap_entries[i].cooldown_until < m_flap_entries[slot].cooldown_until)
+            slot = i;
+          }
+        }
+      memcpy(m_flap_entries[slot].bssid, flap_bssid, 6);
+      m_flap_entries[slot].ssid_crc = flap_ssid_crc;
+      m_flap_entries[slot].cooldown_until = cooldown_until;
+      }
+
+    ESP_LOGI(TAG, "STA bad-signal disconnect (%.1f dBm, reason %d=%s) with modem active: pausing reconnect to '%s' (" MACSTR ") for %d min",
+      last_dbm, disconn.reason, wifi_err_reason_code((wifi_err_reason_t)disconn.reason),
+      flap_ssid.c_str(), MAC2STR(flap_bssid), m_flap_timeout);
+    }
+
   m_sta_connected = false;
+  m_sta_bad_signal = false;
   memset(&m_ip_info_sta,0,sizeof(m_ip_info_sta));
 
   UpdateNetMetrics();
@@ -1317,6 +1504,35 @@ void esp32wifi::EventTimer1(std::string event, void* data)
   {
   UpdateNetMetrics();
 
+  if (m_flap_timeout > 0)
+    {
+    OvmsRecMutexLock exclusive(&m_mutex);
+    bool had_active_flap = false;
+    for (size_t i = 0; i < WIFI_FLAP_MAX_ENTRIES; i++)
+      {
+      wifi_flap_entry_t& entry = m_flap_entries[i];
+      if (entry.cooldown_until == 0)
+        continue;
+      if (!MyNetManager.m_connected_modem)
+        {
+        had_active_flap = true;
+        memset(&entry, 0, sizeof(entry));
+        }
+      else if (monotonictime >= entry.cooldown_until)
+        {
+        ESP_LOGI(TAG, "Flapping timeout expired for " MACSTR " (ssid crc 0x%08" PRIx32 "), resuming normal reconnect",
+          MAC2STR(entry.bssid), entry.ssid_crc);
+        memset(&entry, 0, sizeof(entry));
+        }
+      }
+    if (had_active_flap)
+      {
+      ESP_LOGI(TAG, "Modem connection lost: clearing flapping timeout(s)");
+      if (!m_sta_connected && (m_mode == ESP32WIFI_MODE_CLIENT || m_mode == ESP32WIFI_MODE_APCLIENT))
+        m_sta_reconnect = monotonictime;
+      }
+    }
+
   // If in AP+Client mode, check number of connected AP stations and trigger AP->Client timeout if none
   if (m_mode == ESP32WIFI_MODE_APCLIENT && m_ap2client_enabled && m_ap2client_active)
     {
@@ -1434,8 +1650,32 @@ int esp32wifi::GetNetworkPriority(const char* ssid)
   return INT_MAX;
   }
 
-// Best AP in the scan list that is (a) in the priority list AND (b) has a wifi.ssid
-// password, subject to priority < betterThan and rssi >= rssiFloor.
+// Stored credential for a scan entry, with the same rules as legacy scanning mode:
+// the SSID must be configured (not a .ovms.* side key), "-"/"OPEN" mean no password,
+// and an empty password is only usable on an open network.
+bool esp32wifi::GetScanPassword(const wifi_ap_record_t& ap, std::string& password)
+  {
+  std::string scan_ssid((const char*)ap.ssid);
+  if (endsWith(scan_ssid, ".ovms.staticip") ||
+      endsWith(scan_ssid, ".ovms.mac") ||
+      !MyConfig.IsDefined("wifi.ssid", scan_ssid))
+    return false;
+  password = MyConfig.GetParamValue("wifi.ssid", scan_ssid);
+  if (password == "-" || password == "OPEN")
+    password = "";
+  return (!password.empty() || ap.authmode == WIFI_AUTH_OPEN);
+  }
+
+// Bad-signal skip for connect candidates (at/below wifi.sq.bad), as in legacy scanning.
+bool esp32wifi::SkipBadSignalAP(const wifi_ap_record_t& ap)
+  {
+  return ((MyNetManager.IsWifiBadReconnectEnabled() ||
+           (m_flap_timeout > 0 && MyNetManager.m_connected_modem)) &&
+          ap.rssi <= m_bad_dbm);
+  }
+
+// Best AP in the scan list that is (a) in the priority list AND (b) has a usable wifi.ssid
+// credential and is not flap-paused or bad-signal-skipped, subject to priority < betterThan and rssi >= rssiFloor.
 // Tie-break by RSSI (rssi is plain dBm from wifi_ap_record_t). Returns index or -1.
 int esp32wifi::SelectPriorityAP(wifi_ap_record_t* list, int count, int betterThan, int rssiFloor)
   {
@@ -1449,8 +1689,13 @@ int esp32wifi::SelectPriorityAP(wifi_ap_record_t* list, int count, int betterTha
       continue;
     if (list[k].rssi < rssiFloor)
       continue;
-    if (MyConfig.GetParamValue("wifi.ssid", (const char*)list[k].ssid).empty())
-      continue;                                  // no stored credential -> not connectable
+    std::string password;
+    if (!GetScanPassword(list[k], password))
+      continue;                                  // no usable stored credential -> not connectable
+    if (IsFlapPaused(list[k].bssid, (const char*)list[k].ssid))
+      continue;                                  // reconnect to this AP is paused (flapping)
+    if (SkipBadSignalAP(list[k]))
+      continue;                                  // at/below wifi.sq.bad while bad-signal avoidance is on
     if (prio < best_prio || (prio == best_prio && list[k].rssi > best_rssi))
       {
       best = k;
@@ -1515,7 +1760,7 @@ void esp32wifi::EventWifiScanDone(std::string event, void* data)
       // (disconnected: any usable known network beats nothing)
       ap_connect = SelectPriorityAP(list, apCount, /*betterThan=*/INT_MAX, /*rssiFloor=*/INT_MIN);
       if (ap_connect >= 0)
-        password = MyConfig.GetParamValue("wifi.ssid", (const char*)list[ap_connect].ssid);
+        GetScanPassword(list[ap_connect], password);
       }
     else
       {
@@ -1526,11 +1771,23 @@ void esp32wifi::EventWifiScanDone(std::string event, void* data)
           k+1, (const char*)list[k].ssid, MAC2STR(list[k].bssid), list[k].primary, list[k].rssi);
         if (ap_connect >= 0)
           continue;
+        uint32_t flap_remaining = 0;
+        if (IsFlapPaused(list[k].bssid, (const char*)list[k].ssid, &flap_remaining))
+          {
+          ESP_LOGD(TAG, "ScanDone: skipping ssid='%s' bssid='" MACSTR "' rssi=%d (flapping timeout: %" PRIu32 "s remaining)",
+            (const char*)list[k].ssid, MAC2STR(list[k].bssid), list[k].rssi, flap_remaining);
+          continue;
+          }
+        if (SkipBadSignalAP(list[k]))
+          {
+          ESP_LOGD(TAG, "ScanDone: skipping ssid='%s' bssid='" MACSTR "' rssi=%d <= bad threshold %.1f",
+            (const char*)list[k].ssid, MAC2STR(list[k].bssid), list[k].rssi, m_bad_dbm);
+          continue;
+          }
         if (m_sta_ssid.empty())
           {
           // scanning mode:
-          password = MyConfig.GetParamValue("wifi.ssid", (const char*)list[k].ssid);
-          if (!password.empty())
+          if (GetScanPassword(list[k], password))
             ap_connect = k;
           }
         else
@@ -1562,6 +1819,8 @@ void esp32wifi::EventWifiScanDone(std::string event, void* data)
           ssid = m_sta_ssid; // assume configured SSID on a hidden entry
         ESP_LOGI(TAG, "ScanDone: connect to ssid='%s' bssid='" MACSTR "' chan=%d rssi=%d",
           ssid.c_str(), MAC2STR(list[k].bssid), list[k].primary, list[k].rssi);
+
+        SetSTAWifiMAC(ssid);
 
         memset(&m_wifi_sta_cfg,0,sizeof(m_wifi_sta_cfg));
         strcpy((char*)m_wifi_sta_cfg.sta.ssid, ssid.c_str());
@@ -1606,7 +1865,8 @@ void esp32wifi::EventWifiScanDone(std::string event, void* data)
     if (k >= 0)
       {
       std::string ssid = (const char*)list[k].ssid;
-      std::string password = MyConfig.GetParamValue("wifi.ssid", ssid);
+      std::string password;
+      GetScanPassword(list[k], password);
       ESP_LOGI(TAG, "ScanDone: upgrade to higher-priority ssid='%s' bssid='" MACSTR "' chan=%d rssi=%d",
         ssid.c_str(), MAC2STR(list[k].bssid), list[k].primary, list[k].rssi);
 
@@ -1616,7 +1876,9 @@ void esp32wifi::EventWifiScanDone(std::string event, void* data)
       m_sta_switch_deadline = monotonictime + 15;
       m_sta_reconnect = monotonictime + 15;      // armed fallback if the switch fails
 
+      m_manual_disconnect = true;                // deliberate switch: not a flap / bad-signal drop
       esp_wifi_disconnect();
+      SetSTAWifiMAC(ssid);
 
       memset(&m_wifi_sta_cfg,0,sizeof(m_wifi_sta_cfg));
       strcpy((char*)m_wifi_sta_cfg.sta.ssid, ssid.c_str());
@@ -1677,10 +1939,12 @@ void esp32wifi::OutputStatus(int verbosity, OvmsWriter* writer)
 
   if (m_mode == ESP32WIFI_MODE_CLIENT || m_mode == ESP32WIFI_MODE_APCLIENT)
     {
-    writer->printf("\nSTA SSID: %s (%.1f dBm) [%s]\n  MAC: " MACSTR "\n  IP: " IPSTR "/" IPSTR "\n  GW: " IPSTR "\n  AP: " MACSTR "\n",
+    writer->printf("\nSTA SSID: %s (%.1f dBm) [%s]\n  MAC: " MACSTR "\n  IP: " IPSTR "/" IPSTR "\n  GW: " IPSTR "\n  AP: " MACSTR "\n  Online: %s (V2/V3 check: %s)\n",
       m_wifi_sta_cfg.sta.ssid, (float)m_sta_rssi/10, (m_sta_ssid.empty()) ? "scanning" : "fixed", MAC2STR(m_mac_sta),
       IP2STR(&m_ip_info_sta.ip), IP2STR(&m_ip_info_sta.netmask), IP2STR(&m_ip_info_sta.gw),
-      MAC2STR(m_sta_ap_info.bssid));
+      MAC2STR(m_sta_ap_info.bssid),
+      MyNetManager.IsWifiOnline() ? "yes" : "no",
+      MyNetManager.IsV2V3ConnCheckEnabled() ? "enabled" : "disabled");
     if (PriorityActive())
       {
       int cur = GetNetworkPriority((const char*)m_wifi_sta_cfg.sta.ssid);
@@ -1702,6 +1966,19 @@ void esp32wifi::OutputStatus(int verbosity, OvmsWriter* writer)
         writer->printf("  Priority: inactive - fixed SSID configured\n");
       else if (m_priority_list.empty())
         writer->printf("  Priority: inactive - network list is empty\n");
+      }
+    if (m_flap_timeout > 0 && MyNetManager.m_connected_modem)
+      {
+      OvmsRecMutexLock exclusive(&m_mutex);
+      for (size_t i = 0; i < WIFI_FLAP_MAX_ENTRIES; i++)
+        {
+        const wifi_flap_entry_t& entry = m_flap_entries[i];
+        if (entry.cooldown_until > monotonictime)
+          {
+          writer->printf("  Flap Timeout: paused reconnect to " MACSTR " (ssid crc 0x%08" PRIx32 ") for %" PRIu32 "s\n",
+            MAC2STR(entry.bssid), entry.ssid_crc, entry.cooldown_until - monotonictime);
+          }
+        }
       }
     }
 
@@ -1785,6 +2062,12 @@ void esp32wifi::ConfigChanged(std::string event, void* data)
     // Network config has been changed, apply:
     m_good_dbm = MyConfig.GetParamValueFloat("network", "wifi.sq.good", -87);
     m_bad_dbm = MyConfig.GetParamValueFloat("network", "wifi.sq.bad", -89);
+    if (m_good_dbm < m_bad_dbm)
+      {
+      float x = m_good_dbm;
+      m_good_dbm = m_bad_dbm;
+      m_bad_dbm = x;
+      }
     m_ap2client_timeout  = MyConfig.GetParamValueInt("network", "wifi.ap2client.timeout", 30) * 60;        //!< Wifi Mode APClient to client timeout in minutes to seconds for ticker1
     m_ap2client_enabled  = MyConfig.GetParamValueInt("network", "wifi.ap2client.enable", false);           //!< Wifi Mode APClient to client enable/disable    
     m_ap2client_active = m_ap2client_enabled;                                                              // Mirror enabled to active
@@ -1792,6 +2075,11 @@ void esp32wifi::ConfigChanged(std::string event, void* data)
     m_priority_interval = MyConfig.GetParamValueInt("network", "wifi.priority.interval", 60);
     if (m_priority_interval < 10) m_priority_interval = 10;                                                // clamp: avoid hammering
     ParsePriorityList(MyConfig.GetParamValue("network", "wifi.priority", ""));
+    m_flap_timeout = MyConfig.GetParamValueInt("network", "wifi.flap.timeout", 0);
+    if (m_flap_timeout < 0)
+      m_flap_timeout = 0;
+    if (m_flap_timeout == 0)
+      ResetFlapPause();
     }
   }
 
@@ -1913,4 +2201,56 @@ void esp32wifi::SetAPWifiBW()
       return;
       }
     }
+  }
+
+void esp32wifi::SetSTAWifiMAC(std::string ssid)
+  {
+  uint8_t target_mac[6];
+  esp_read_mac(target_mac, ESP_MAC_WIFI_STA);
+
+  std::string mac_str;
+  if (!ssid.empty())
+    mac_str = MyConfig.GetParamValue("wifi.ssid", ssid + ".ovms.mac");
+
+  if (!mac_str.empty())
+    {
+    uint8_t custom_mac[6];
+    char tail = 0;
+    int parsed = sscanf(mac_str.c_str(), "%2hhx:%2hhx:%2hhx:%2hhx:%2hhx:%2hhx%c",
+      &custom_mac[0], &custom_mac[1], &custom_mac[2],
+      &custom_mac[3], &custom_mac[4], &custom_mac[5], &tail);
+
+    if (parsed != 6)
+      {
+      ESP_LOGE(TAG, "SetSTAWifiMAC: invalid MAC format '%s' (expected xx:xx:xx:xx:xx:xx), using hardware MAC", mac_str.c_str());
+      }
+    else if (custom_mac[0] & 0x01)
+      {
+      ESP_LOGE(TAG, "SetSTAWifiMAC: invalid MAC '%s' (bit 0 of first byte must be 0 / unicast), using hardware MAC", mac_str.c_str());
+      }
+    else
+      {
+      memcpy(target_mac, custom_mac, 6);
+      }
+    }
+
+  uint8_t current_mac[6];
+  if (esp_wifi_get_mac(WIFI_IF_STA, current_mac) == ESP_OK &&
+      memcmp(current_mac, target_mac, 6) == 0)
+    {
+    memcpy(m_mac_sta, current_mac, 6);
+    return;
+    }
+
+  esp_err_t err = esp_wifi_set_mac(WIFI_IF_STA, target_mac);
+  if (err != ESP_OK)
+    {
+    ESP_LOGE(TAG, "SetSTAWifiMAC: esp_wifi_set_mac failed; error=0x%x", err);
+    }
+  else
+    {
+    ESP_LOGI(TAG, "SetSTAWifiMAC: STA MAC for SSID '%s' set to " MACSTR,
+      ssid.empty() ? "*" : ssid.c_str(), MAC2STR(target_mac));
+    }
+  esp_wifi_get_mac(WIFI_IF_STA, m_mac_sta);
   }    
