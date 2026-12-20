@@ -165,6 +165,7 @@ The dedicated web page provides monitoring, settings, and manual controls:
   - *Start 12V trickle charge at* (``[xsq] 12v.trickle.charging``, 11.50–12.50 V, default: 12.00 V).
   - *12V charge threshold* (``[xsq] 12v.chg.threshold``, 12.70–14.30 V, default: 13.10 V, also available in ``/xsq/adc``).
   - *Park Time Trickle Charge:*
+
     - *Trickle after park days* (``[xsq] 12v.trickle.park.days``, 0 = disabled, 1–60 days, default: 0).
     - *Scheduled time* (``[xsq] 12v.trickle.park.time``, local time ``HH:MM``, default: ``12:00``).
     - *Park trickle duration* (``[xsq] 12v.trickle.park.duration``, 5 / 10 / 15 / 20 / 25 / 30 min, default: 10 min).
@@ -282,9 +283,9 @@ xsq.12v.trickle.count                  12V trickle charge counted in 24h, reset 
 xsq.12v.undervolt.history              12V undervoltage history vector (<12V>)
 =========================== ==============
 
-------------------------------------------------
+-------------------------------------------------
 12V charging threshold ([xsq] 12v.chg.threshold):
-------------------------------------------------
+-------------------------------------------------
 
 The configuration parameter ``[xsq] 12v.chg.threshold`` (default: ``13.10`` V) defines the
 12V voltage threshold used to detect active 12V charging and stable DC-DC converter output:
