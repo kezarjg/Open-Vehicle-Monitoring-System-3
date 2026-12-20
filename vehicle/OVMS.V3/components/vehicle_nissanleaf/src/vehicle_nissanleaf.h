@@ -34,6 +34,7 @@
 
 #include <iostream>
 #include <algorithm>
+#include <vector>
 #include "freertos/timers.h"
 #include "vehicle.h"
 #ifdef CONFIG_OVMS_COMP_WEBSERVER
@@ -107,6 +108,32 @@ typedef enum
   LOW_TEMP
   } PowerLimitStates;
 
+// Body commands sent on the CAR bus, see BodyCommandStart()
+typedef enum
+  {
+  BODY_CHARGEPORT,
+  BODY_LOCK,
+  BODY_UNLOCK,
+  BODY_HORN,
+  BODY_LIGHTS,
+  BODY_BUZZER
+  } BodyCommand;
+
+typedef struct
+  {
+  uint8_t wait;       // number of 100ms ticks after the previous step
+  uint16_t id;
+  uint8_t data[8];
+  } body_step_t;
+
+typedef enum
+  {
+  BODY_PHASE_IDLE,
+  BODY_PHASE_WAIT_BCM,      // waiting for the BCM's 0x60d
+  BODY_PHASE_SEND,          // sending the frames
+  BODY_PHASE_WAIT_RESULT    // waiting for the result
+  } BodyPhase;
+
 class OvmsVehicleNissanLeaf : public OvmsVehicle
   {
   public:
@@ -138,6 +165,40 @@ class OvmsVehicleNissanLeaf : public OvmsVehicle
     void CcDisableTimer();
     void MITMDisableTimer();
     
+
+  // --------------------------------------------------------------------------
+  // Body commands
+  //  - implementation: nl_body.cpp
+  //
+
+  public:
+    void BodyCommandTimer();
+    vehicle_command_t BodyCommandStart(BodyCommand command);
+    static void shell_body_command(int verbosity, OvmsWriter* writer, OvmsCommand* cmd, int argc, const char* const* argv);
+
+  private:
+    void BodyCommandStop(const char* result, const char* alert = NULL);
+    bool BodyDoorOpen();
+    bool BodyBcmLive();
+    void BodyCommandAdd(uint8_t wait, uint16_t id, uint8_t b0, uint8_t b1, uint8_t b2, uint8_t b3, uint8_t b4, uint8_t b5);
+    void BodyHeartbeat();
+    void BodySendStep();
+    void BodyCheckResult();
+
+    TimerHandle_t m_bodyCommandTimer;
+    std::vector<body_step_t> m_body_steps;              // frames of the running body command
+    BodyCommand m_body_command = BODY_CHARGEPORT;
+    BodyPhase   m_body_phase = BODY_PHASE_IDLE;
+    uint8_t     m_body_ticks = 0;                       // 100ms ticks left in the current phase or step
+    size_t      m_body_pos = 0;                         // next step to send
+    bool        m_body_heartbeat = false;               // True if the body network was asleep and is held awake by us
+    const char* m_body_alert = NULL;                    // Notification text waiting for Ticker1
+    uint32_t    m_can2_rx_time = 0;                     // Time of the last frame received on the CAR bus
+    uint32_t    m_bcm_state_time = 0;                   // Time of the last 0x60d from the BCM
+    uint32_t    m_bcm_control_time = 0;                 // Time of the last 0x35d from the BCM
+    uint8_t     m_bcm_control[8] = {0};                 // Last 0x35d from the BCM
+    uint32_t    m_lid_release_time = 0;                 // Time of the last 0x50a showing the charge port lid release
+
 
   // --------------------------------------------------------------------------
   // Webserver subsystem
@@ -232,6 +293,7 @@ class OvmsVehicleNissanLeaf : public OvmsVehicle
     OvmsMetricBool *m_climate_fan_only;
     OvmsMetricBool *m_climate_remoteheat;
     OvmsMetricBool *m_climate_remotecool;
+    OvmsMetricBool *m_climate_reardefrost;
     OvmsMetricBool *m_climate_rqinprogress;
     OvmsMetricString *m_climate_vent;
     OvmsMetricString *m_climate_intake;
@@ -245,6 +307,7 @@ class OvmsVehicleNissanLeaf : public OvmsVehicle
     OvmsMetricFloat *m_qc_relay_status;
     OvmsMetricFloat *m_ac_relay_status;
     OvmsMetricInt *m_charge_mode;
+    OvmsMetricString *m_connector_lock;                 // Position of the charge connector lock switch
 
     int    cfg_ev_request_port = DEFAULT_PIN_EV;        // EGPIO port number for EV SYSTEM ACTIVATION REQUEST
     int    cfg_allowed_rangedrop;                       // Allowed drop of range after charging
@@ -268,6 +331,8 @@ class OvmsVehicleNissanLeaf : public OvmsVehicle
     bool        m_ZE0_charger = false;                  // True if 2011-2012 ZE0 LEAF with 0x380 message (Gen 1)
     bool        m_AZE0_charger = false;                 // True if 2013+ AZE0, NV200, ZE1 LEAF with 0x390 message (Gen 2)
     bool        m_climate_really_off = false;           // Needed for AZE0 to shown correct hvac status while charging
+    bool        m_ready = false;                        // True while the ready lamp (0x50d) is on
+    bool        m_alarm_armed = false;                  // True while the alarm is armed (0x358)
     bool        m_kWh_capacity_read = false;            // m_battery_energy_capacity Ah*V fallback inhibitor
 
     OvmsPoller::poll_pid_t* obdii_polls;
