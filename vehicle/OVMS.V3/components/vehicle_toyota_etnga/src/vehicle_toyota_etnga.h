@@ -277,7 +277,7 @@ private:
     // Charge session report (etnga_charge_report.cpp)
     void UpdateChargeSessionStats();   // live aggregation while charging (peak power, temp range, type)
     void RenderPowerSvg(std::ostream& out);  // stream the inline SVG power(+SOC)-vs-time chart from m_charge_session.svg
-    void GenerateChargeReport();       // write the session-end HTML report to /store/charge-reports/
+    void GenerateChargeReport();       // write the session-end HTML report (location: see ChargeReportDir)
     void OpenChargePhase(bool is_dc);   // INC-1: start a new charge phase on AC/DC entry
     void CloseChargePhase();            // INC-1: close the open phase on WAIT / report time
     void ClassifyLimitingSide();                        // INC-2: set the open phase's limiting side at close
